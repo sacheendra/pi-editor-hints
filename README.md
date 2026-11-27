@@ -13,7 +13,9 @@ focus (a dialog or selector is open), no hint is written.
 The OSC is zero-width for pi-tui and does not change what is drawn. The tests
 check this in regular and fullscreen mode.
 
-This package is the pi side only. Prediction in the terminal is not part of it.
+This package is the pi side, plus `replica.mjs`: a helper the terminal can run
+to replay keys through pi's own editor code (see [REPLICA.md](REPLICA.md)).
+Prediction in the terminal is not part of it.
 
 ## Install
 
@@ -60,6 +62,12 @@ Example: `ESC]7502;v=1:seq=4:keys=4:row=0:rows=1:col=4:width=79:lrow=0:ac=0:pre=
 | `post` | base64 (UTF-8) of the current logical line after the cursor. |
 | `trunc` | `1` if `pre`/`post` were left out because the line is over 2048 bytes. |
 
+### Replica fields
+
+Each hint also carries `pi`, `ext`, `kb` and `st` (pi-tui version, extension
+version, keybindings hash, editor state) for the editor replica. They are
+additive and `v` stays `1`. Details: [REPLICA.md](REPLICA.md).
+
 ### Notes for the terminal side
 
 - Anchor the hint to the cell where it was parsed and move it with scrolling.
@@ -71,35 +79,52 @@ Example: `ESC]7502;v=1:seq=4:keys=4:row=0:rows=1:col=4:width=79:lrow=0:ac=0:pre=
   rewritten without a hint, so the hint is gone. pi sends no separate "off"
   message.
 - Treat every received hint as a position update, even with an unchanged `seq`.
-- Safe to predict: printable characters, backspace, left/right within the
-  current visual line. Re-wrap only if you re-implement pi's `wordWrapLine`;
-  otherwise stop predicting when the line would overflow `width`.
+- Without the replica: safe to predict printable characters, backspace,
+  left/right within the current visual line. Re-wrap only if you re-implement
+  pi's `wordWrapLine`; otherwise stop predicting when the line would overflow
+  `width`.
 - Backspace right after a paste marker such as `[paste #1 +12 lines]` deletes
   the whole marker. `pre`/`post` contain the marker text, not the pasted text.
-- Any other key (Enter, Tab, Esc, Up/Down, ctrl/alt combinations) means stop
-  predicting until a hint arrives with `keys` >= the number you sent.
+- Without the replica, any other key (Enter, Tab, Esc, Up/Down, ctrl/alt
+  combinations) means stop predicting until a hint arrives with `keys` >= the
+  number you sent.
 - `keys` counts code points: a character made of several code points (for
   example an emoji with a skin tone modifier) counts more than once. Keys that
   pi consumes before the editor (while a dialog has focus, extension input
   listeners) are not counted. Compare deltas from the hint you started
   predicting at, not absolute values.
 
-## Tests
+## Replica (replica.mjs)
 
-Requirements: `pi` on `PATH` (or set `PI_BIN`), `python3` with `venv`.
+A helper the terminal runs on its own machine (node and the same pi version
+installed). It replays keys through pi's own `Editor` code and returns the rows
+pi will draw, or refuses keys it cannot predict exactly.
 
 ```sh
-npm test          # or: sh test/run.sh
+node replica.mjs [--pi-tui DIR] [--agent-dir DIR]
 ```
 
-The first run creates `test/.venv` with `pyte` and `wcwidth`. A full run takes
-about a minute. `test/harness.py` runs real pi in a pty with a throwaway
-config dir (no model calls, your settings are untouched), types into the
-editor, feeds the output through `pyte`, and checks every hint against the
-screen. A second pi with `PI_EDITOR_HINTS=0` gets the same keys, and its
-screen must be identical. After each step the harness waits for a settled
-state instead of sleeping for a fixed time.
-It covers regular and fullscreen mode with `editorPaddingX` 0 and 2.
+Protocol and refusals: [REPLICA.md](REPLICA.md).
+
+## Tests
+
+Requirements: `pi` on `PATH` (or set `PI_BIN`), `node`, `python3` with `venv`.
+
+```sh
+npm test          # node --test test/replica.test.mjs, then sh test/run.sh
+```
+
+- `test/replica.test.mjs`: the `replica.mjs` protocol, with legacy and kitty
+  key encodings.
+- `test/harness.py` (via `test/run.sh`): real pi in a pty with a throwaway
+  config dir (no model calls, your settings are untouched), output fed through
+  `pyte`. Every hint is checked against the screen; a second pi with
+  `PI_EDITOR_HINTS=0` gets the same keys and must show the same screen; each
+  step's keys are replayed in `replica.mjs` and compared. `test/shortcut-ext.ts`
+  adds one extension shortcut for the `xkeys` check. Runs regular and
+  fullscreen mode with `editorPaddingX` 0 and 2, about a minute. The first run
+  creates `test/.venv` with `pyte` and `wcwidth`.
+
 Options: `--mode regular|fullscreen`, `--pad N`, `--log-dir DIR`,
 `--skip-gating`; `EDITOR_HINTS_EXT=path` tests another copy of the extension.
 
@@ -107,10 +132,11 @@ Options: `--mode regular|fullscreen`, `--pad N`, `--log-dir DIR`,
 
 - Replaces the editor with `setEditorComponent`. Another extension that also
   replaces the editor will win or lose depending on load order.
-- Reads a few private `Editor` fields (`lastWidth`, `renderedVisibleLineCount`,
-  `buildVisualLineMap`). Tested with pi 1.5.0. If they change, the hint can be
+- Reads private `Editor` fields (`lastWidth`, `renderedVisibleLineCount`,
+  `buildVisualLineMap`, and for `st` the fields listed in REPLICA.md). Tested
+  with pi 1.5.0. If they change, the hint can be
   wrong or missing (errors while building the hint drop the hint, never the
   frame).
-- Not tested: terminal resize, `showHardwareCursor: true`, overlays drawn over
-  the editor line, Kitty keyboard protocol input.
+- Not tested end to end (pty harness): terminal resize, `showHardwareCursor:
+  true`, overlays drawn over the editor line, Kitty keyboard protocol input.
 - Text pasted by other extensions with `pasteToEditor` counts as a key.

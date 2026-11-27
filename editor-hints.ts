@@ -9,15 +9,21 @@
  * Enabled when HC_TERMINAL_ID is set (the terminal sets it, e.g. Herdr).
  * PI_EDITOR_HINTS=1 forces it on, PI_EDITOR_HINTS=0 forces it off.
  *
- * Wire format (v1): ESC ] 7502 ; k=v:k=v:... ESC \
- * See README.md for the field list.
+ * Wire format: ESC ] 7502 ; k=v:... ESC \ — fields in README.md, replica
+ * fields in REPLICA.md.
  */
 
-import { CustomEditor, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { CURSOR_MARKER, visibleWidth } from "@earendil-works/pi-tui";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { CustomEditor, type ExtensionAPI, getPackageDir } from "@earendil-works/pi-coding-agent";
+import { CURSOR_MARKER, getKeybindings, isKittyProtocolActive, parseKey, visibleWidth } from "@earendil-works/pi-tui";
 
-export const OSC_ID = 7502;
+const OSC_ID = 7502;
+/** Version of this extension; replica.mjs must report the same. Keep in sync with package.json. */
+const EXT_VERSION = "0.2.0";
 const MAX_LINE_BYTES = 2048;
+const MAX_STATE_BYTES = 6144;
 const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
 
@@ -27,7 +33,7 @@ function isHighSurrogate(data: string): boolean {
 	return c >= 0xd800 && c <= 0xdbff;
 }
 
-export function hintsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+function hintsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
 	const force = env.PI_EDITOR_HINTS;
 	if (force === "0") return false;
 	if (force === "1") return true;
@@ -44,11 +50,65 @@ interface EditorInternals {
 	lastWidth?: number;
 	renderedVisibleLineCount?: number;
 	buildVisualLineMap?: (width: number) => { logicalLine: number; startCol: number; length: number }[];
+	// replica state
+	scrollOffset: number;
+	preferredVisualCol: number | null;
+	snappedFromCursorCol: number | null;
+	lastAction: string | null;
+	jumpMode: string | null;
+	killRing: { ring: string[] };
+	pasteCounter: number;
+	pastes: Map<number, string>;
+	historyIndex: number;
+	autocompleteTriggerCharacters: string[];
+	tui: { terminal: { rows: number }; getShowHardwareCursor?: () => boolean };
 }
 
-export class EditorHintsEditor extends CustomEditor {
+/**
+ * FNV-1a (32 bit) of the effective keybindings, as 8 hex chars: JSON of
+ * [[id, [keys sorted]], ...] sorted by id. replica.mjs has the
+ * same function; both must give the same hash for the same bindings.
+ */
+function keybindingsHash(resolved: Record<string, string | string[]>): string {
+	const entries = Object.keys(resolved)
+		.sort()
+		.map((id) => [id, ([] as string[]).concat(resolved[id] ?? []).sort()]);
+	let h = 0x811c9dc5;
+	for (const b of Buffer.from(JSON.stringify(entries), "utf8")) {
+		h ^= b;
+		h = Math.imul(h, 0x01000193) >>> 0;
+	}
+	return h.toString(16).padStart(8, "0");
+}
+
+let piTuiVersion: string | null | undefined;
+/** Version of the installed pi-tui package next to pi-coding-agent; null if not found. */
+function getPiTuiVersion(): string | null {
+	if (piTuiVersion !== undefined) return piTuiVersion;
+	piTuiVersion = null;
+	try {
+		const pkgDir = getPackageDir();
+		let file: string;
+		try {
+			file = createRequire(join(pkgDir, "package.json")).resolve("@earendil-works/pi-tui/package.json");
+		} catch {
+			file = join(pkgDir, "..", "pi-tui", "package.json");
+		}
+		const v = JSON.parse(readFileSync(file, "utf8")).version;
+		if (typeof v === "string" && v) piTuiVersion = v;
+	} catch {
+		// stays null
+	}
+	return piTuiVersion;
+}
+
+// Keys that an extension shortcut consumed in this process. The replica cannot see
+// extension shortcuts, so they are sent in st once they have been used.
+const extensionShortcutKeys = new Set<string>();
+
+class EditorHintsEditor extends CustomEditor {
 	private inPaste = false;
-	private lastPayload: string | undefined;
+	private lastBody: string | undefined;
 	private lastSeq = 0;
 
 	handleInput(data: string): void {
@@ -62,7 +122,21 @@ export class EditorHintsEditor extends CustomEditor {
 			const start = data.indexOf(PASTE_START);
 			if (start !== -1 && !data.includes(PASTE_END, start)) this.inPaste = true;
 		}
-		super.handleInput(data);
+		const shortcut = this.onExtensionShortcut;
+		if (shortcut) {
+			// Record keys consumed by extension shortcuts (for st.xkeys).
+			this.onExtensionShortcut = (d: string) => {
+				const used = shortcut(d);
+				const id = used ? parseKey(d) : undefined;
+				if (id) extensionShortcutKeys.add(id);
+				return used;
+			};
+		}
+		try {
+			super.handleInput(data);
+		} finally {
+			if (shortcut) this.onExtensionShortcut = shortcut;
+		}
 	}
 
 	render(width: number): string[] {
@@ -105,7 +179,6 @@ export class EditorHintsEditor extends CustomEditor {
 		const lrow = row - this.cursorChunkIndex(cursor.line, text, cursor.col, layoutWidth);
 
 		const fields: [string, string | number][] = [
-			["v", 1],
 			["keys", keyCounter],
 			["row", row],
 			["rows", rows],
@@ -120,15 +193,70 @@ export class EditorHintsEditor extends CustomEditor {
 			fields.push(["pre", Buffer.from(text.slice(0, cursor.col), "utf8").toString("base64")]);
 			fields.push(["post", Buffer.from(text.slice(cursor.col), "utf8").toString("base64")]);
 		}
-		const payload = fields.map(([k, v]) => `${k}=${v}`).join(":");
+		try {
+			fields.push(...this.buildReplicaFields(width));
+		} catch {
+			// Replica fields are optional; the hint still goes out without them.
+		}
+		const body = fields.map(([k, v]) => `${k}=${v}`).join(":");
 		// seq changes only when the hint content changes, so an unchanged editor line
 		// stays byte-identical and pi-tui's differential renderer does not rewrite it.
-		if (payload !== this.lastPayload) {
-			this.lastPayload = payload;
+		if (body !== this.lastBody) {
+			this.lastBody = body;
 			this.lastSeq = ++seqCounter;
 		}
-		const [v, ...rest] = payload.split(":");
-		return `\x1b]${OSC_ID};${[v, `seq=${this.lastSeq}`, ...rest].join(":")}\x1b\\`;
+		return `\x1b]${OSC_ID};v=1:seq=${this.lastSeq}:${body}\x1b\\`;
+	}
+
+	/**
+	 * Replica fields: pi, ext, kb and st (st left out when the state JSON is over
+	 * MAX_STATE_BYTES). None without a pi-tui version.
+	 */
+	private buildReplicaFields(width: number): [string, string | number][] {
+		const pi = getPiTuiVersion();
+		if (!pi) return [];
+		const fields: [string, string | number][] = [
+			["pi", pi],
+			["ext", EXT_VERSION],
+			["kb", keybindingsHash(getKeybindings().getResolvedBindings())],
+		];
+		const json = JSON.stringify(this.replicaState(width));
+		if (Buffer.byteLength(json, "utf8") <= MAX_STATE_BYTES) {
+			fields.push(["st", Buffer.from(json, "utf8").toString("base64")]);
+		}
+		return fields;
+	}
+
+	/** Editor state for the replica (see REPLICA.md). Field names match pi-tui's Editor fields. */
+	private replicaState(width: number): Record<string, unknown> {
+		const e = this as unknown as EditorInternals;
+		const cursor = this.getCursor();
+		const ring = e.killRing?.ring;
+		if (!Array.isArray(ring) || !(e.pastes instanceof Map)) throw new Error("Editor internals changed");
+		return {
+			lines: this.getLines(),
+			cursorLine: cursor.line,
+			cursorCol: cursor.col,
+			scrollOffset: e.scrollOffset,
+			preferredVisualCol: e.preferredVisualCol,
+			snappedFromCursorCol: e.snappedFromCursorCol,
+			lastAction: e.lastAction,
+			jumpMode: e.jumpMode,
+			killRing: [...ring],
+			pasteCounter: e.pasteCounter,
+			pasteIds: [...e.pastes.keys()],
+			historyIndex: e.historyIndex,
+			width,
+			paddingX: this.getPaddingX(),
+			termRows: e.tui.terminal.rows,
+			autocompleteMaxVisible: this.getAutocompleteMaxVisible(),
+			autocomplete: this.isShowingAutocomplete(),
+			autocompleteTriggerCharacters: [...e.autocompleteTriggerCharacters],
+			disableSubmit: this.disableSubmit,
+			kitty: isKittyProtocolActive(),
+			hardwareCursor: e.tui.getShowHardwareCursor?.() ?? false,
+			xkeys: [...extensionShortcutKeys],
+		};
 	}
 
 	/**

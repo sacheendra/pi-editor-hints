@@ -2,22 +2,18 @@
 """
 End-to-end check for editor-hints.ts.
 
-Runs real pi in a pty (no session, no other extensions, offline, throwaway
-PI_CODING_AGENT_DIR) and feeds its output live into the pyte VT emulator while
-typing a scripted sequence of keys. For every OSC 7502 hint it checks, at the
-end of every frame where the hint is still on screen:
+Runs real pi in a pty (no session, offline, throwaway PI_CODING_AGENT_DIR),
+types a scripted sequence of keys and feeds the output live into the pyte VT
+emulator. Every OSC 7502 hint still on screen at the end of a frame must match
+pi's cursor, the editor borders and the text on screen.
 
-  - the emulator cursor when the OSC was parsed (tracked through scrolling)
-    equals the hardware cursor pi set for that frame, and that cell is pi's
-    reverse-video fake cursor,
-  - row/rows/col/width/lrow match the editor borders and text on screen,
-  - pre+post is the logical line on screen (and equals the scripted line at
-    the end of each step), keys equals the number of keys sent, ac matches.
+A second pi with PI_EDITOR_HINTS=0 gets the same keys, must never emit OSC 7502,
+and its screen must be identical after each step (the harness waits for a
+settled state, no fixed sleeps).
 
-Each configuration runs a second pi with PI_EDITOR_HINTS=0 side by side, gets
-the same keys, and must never emit OSC 7502. After each step the harness waits
-(no fixed sleeps) until both are quiet, the hint shows the expected state, and
-both screens (text, attributes, cursor) are identical; a timeout is a failure.
+Before each step the current hint's st is loaded into replica.mjs and the step's
+keys are replayed: the replica must either match pi's rows, cursor, next st and
+keys delta, or refuse as the step says.
 
 Never presses Enter on a prompt, so no model is called.
 """
@@ -36,6 +32,7 @@ import select
 import shutil
 import signal
 import struct
+import subprocess
 import sys
 import tempfile
 import termios
@@ -66,18 +63,20 @@ class Step:
     focused: bool = True  # editor expected to own the cursor at step end
     ac: int | None = None  # expected autocomplete flag at step end
     lrow_negative: bool = False  # expect the logical line start scrolled off
+    trunc: bool = False  # expect trunc=1 (line over 2048 bytes)
+    no_st: bool = False  # expect st left out (state over 6144 bytes)
+    # "full": must predict all keys; a regex: must refuse with a matching reason; None: not checked
+    replica: str | None = "full"
 
 
 def paste(text: str) -> str:
     return f"\x1b[200~{text}\x1b[201~"
 
 
-def text_keys(text: str) -> int:
-    return len(text)  # Python str = code points
-
-
 LEFT, RIGHT, UP, BS = "\x1b[D", "\x1b[C", "\x1b[A", "\x7f"
 CTRL_J, CTRL_C, CTRL_E, ESC, ENTER = "\n", "\x03", "\x05", "\x1b", "\r"
+CTRL_A, CTRL_K, CTRL_U, CTRL_W, CTRL_Y, CTRL_RBRACKET = "\x01", "\x0b", "\x15", "\x17", "\x19", "\x1d"
+ALT_B, ALT_F, ALT_Q, ALT_Y = "\x1bb", "\x1bf", "\x1bq", "\x1by"
 
 FOX = " the quick brown fox jumps over the lazy dog"
 BIG_PASTE = "\n".join(f"pasted line {i}" for i in range(12))
@@ -85,15 +84,16 @@ SCROLL_TEXT = " ".join(f"word{i}" for i in range(90))
 
 
 def build_script() -> list[Step]:
+    # Typed text counts one key per code point, which is len() of a Python str.
     s: list[Step] = []
     s.append(Step("ascii", "hello", 5, pre="hello", post=""))
     t = " wörld 你好 😀"
-    s.append(Step("wide chars and emoji", t, text_keys(t), pre="hello wörld 你好 😀", post=""))
+    s.append(Step("wide chars and emoji", t, len(t), pre="hello wörld 你好 😀", post=""))
     s.append(Step("left x3", LEFT * 3, 3, pre="hello wörld 你", post="好 😀"))
     s.append(Step("backspace wide", BS, 1, pre="hello wörld ", post="好 😀"))
     s.append(Step("right", RIGHT, 1, pre="hello wörld 好", post=" 😀"))
     s.append(Step("end", CTRL_E, 1, pre="hello wörld 好 😀", post=""))
-    s.append(Step("wrap words", FOX * 2, text_keys(FOX * 2), pre="hello wörld 好 😀" + FOX * 2, post=""))
+    s.append(Step("wrap words", FOX * 2, len(FOX * 2), pre="hello wörld 好 😀" + FOX * 2, post=""))
     line1 = "hello wörld 好 😀" + FOX * 2
     s.append(Step("left across wrap", LEFT * 50, 50, pre=line1[:-50], post=line1[-50:]))
     s.append(Step("end again", CTRL_E, 1, pre=line1, post=""))
@@ -102,23 +102,45 @@ def build_script() -> list[Step]:
     line1 += " " + long_word
     s.append(Step("newline (ctrl+j)", CTRL_J, 1, pre="", post=""))
     s.append(Step("second line", "second line", 11, pre="second line", post=""))
-    s.append(Step("paste multi-line", paste("alpha\nbeta"), 1, pre="beta", post=""))
-    s.append(Step("paste large (marker)", paste(BIG_PASTE), 1, pre="beta[paste #1 +12 lines]", post=""))
+    s.append(Step("paste multi-line", paste("alpha\nbeta"), 1, pre="beta", post="", replica="paste"))
+    s.append(Step("paste large (marker)", paste(BIG_PASTE), 1, pre="beta[paste #1 +12 lines]", post="", replica="paste"))
     s.append(Step("backspace marker", BS, 1, pre="beta", post=""))
     s.append(Step("up", UP, 1, line="second linealpha"))
     s.append(Step("up into wrapped line", UP, 1, line=line1))
-    s.append(Step("ctrl+c clears", CTRL_C, 1, pre="", post=""))
-    s.append(Step("scrolling line", SCROLL_TEXT, text_keys(SCROLL_TEXT), pre=SCROLL_TEXT, post="", lrow_negative=True))
-    s.append(Step("ctrl+c clears again", CTRL_C, 1, pre="", post=""))
+    s.append(Step("ctrl+c clears", CTRL_C, 1, pre="", post="", replica="app key"))
+    s.append(Step("scrolling line", SCROLL_TEXT, len(SCROLL_TEXT), pre=SCROLL_TEXT, post="", lrow_negative=True))
+    s.append(Step("ctrl+c clears again", CTRL_C, 1, pre="", post="", replica="app key"))
+    # test/shortcut-ext.ts binds alt+q. Its first use is invisible to the replica;
+    # after that st.xkeys has it and the replica refuses it.
+    s.append(Step("extension shortcut", ALT_Q, 1, pre="", post="", replica="not an editor key"))
+    s.append(Step("extension shortcut again", ALT_Q, 1, pre="", post="", replica="extension shortcut"))
+    wide = "你" * 700  # 2100 bytes
+    s.append(Step("long line (trunc)", wide, len(wide), trunc=True))
+    # Line 6300 bytes plus 2100 in the kill ring: st is left out.
+    s.append(Step("kill and yank x3 (no st)", CTRL_U + CTRL_Y * 3, 4, trunc=True, no_st=True, replica=None))
+    s.append(Step("ctrl+c clears long line", CTRL_C, 1, pre="", post="", replica=None))
     s.append(Step("slash opens autocomplete", "/", 1, pre="/", post="", ac=1))
     s.append(Step("filter autocomplete", "set", 3, pre="/set", post="", ac=1))
-    s.append(Step("escape closes autocomplete", ESC, 1, pre="/set", post="", ac=0))
+    s.append(Step("escape closes autocomplete", ESC, 1, pre="/set", post="", ac=0, replica="app key|menu"))
     s.append(Step("type /settings", "tings", 5, pre="/settings", post=""))
     # Enter on a slash command opens the settings dialog; it is not a model prompt.
-    s.append(Step("open settings dialog", ENTER, 1, focused=False))
-    s.append(Step("keys while dialog open", "\x1b[B", 0, focused=False))
-    s.append(Step("close dialog", ESC, 0, pre="", post=""))
+    s.append(Step("open settings dialog", ENTER, 1, focused=False, replica="menu"))
+    s.append(Step("keys while dialog open", "\x1b[B", 0, focused=False, replica=None))
+    s.append(Step("close dialog", ESC, 0, pre="", post="", replica=None))
     s.append(Step("type after dialog", "ok", 2, pre="ok", post=""))
+    s.append(Step("more words", " more words here", 16, pre="ok more words here", post=""))
+    s.append(Step("word left (alt+b)", ALT_B, 1, pre="ok more words ", post="here"))
+    s.append(Step("ctrl+w", CTRL_W, 1, pre="ok more ", post="here"))
+    s.append(Step("yank (ctrl+y)", CTRL_Y, 1, pre="ok more words ", post="here"))
+    s.append(Step("home (ctrl+a)", CTRL_A, 1, pre="", post="ok more words here"))
+    s.append(Step("ctrl+k", CTRL_K, 1, pre="", post=""))
+    s.append(Step("yank again", CTRL_Y, 1, pre="ok more words here", post=""))
+    s.append(Step("yank pop (alt+y)", ALT_Y, 1, pre="words ", post=""))
+    s.append(Step("jump to char (ctrl+] s)", CTRL_A + CTRL_RBRACKET + "s", 3, pre="word", post="s "))
+    s.append(Step("ctrl+u", CTRL_U, 1, pre="", post="s "))
+    s.append(Step("word right (alt+f)", ALT_F, 1, pre="s", post=" "))
+    s.append(Step("up on first line goes to line start", UP, 1, pre="", post="s "))
+    s.append(Step("up at line start is history", UP, 1, replica="History"))
     return s
 
 
@@ -202,7 +224,7 @@ def snapshot(screen: pyte.Screen):
     return (tuple(rows), screen.cursor.x, screen.cursor.y)
 
 
-def nows(s: str) -> str:
+def strip_ws(s: str) -> str:
     return re.sub(r"\s+", "", s)
 
 
@@ -213,6 +235,7 @@ class Failures:
     def __init__(self, label: str):
         self.label = label
         self.items: list[str] = []
+        self.replica_steps = 0
 
     def add(self, where: str, msg: str):
         self.items.append(f"[{self.label}] {where}: {msg}")
@@ -256,15 +279,17 @@ def check_hint_on_screen(screen: TrackingScreen, h: Hint, pad: int, where: str, 
             bad(f"row {y} wider than width: {t!r}")
 
     ac = h.i("ac")
+    if ac not in (0, 1):
+        bad(f"ac={ac}")
     if h.fields.get("trunc") == "1":
         return
     pre, post = h.b64("pre"), h.b64("post")
     # Text left of the cursor on the cursor row is the tail of pre; right of it starts post.
     left = row_text(screen, cy, pad, cx)
     right = row_text(screen, cy, cx).rstrip()
-    if not nows(pre).endswith(nows(left)):
+    if not strip_ws(pre).endswith(strip_ws(left)):
         bad(f"screen left of cursor {left!r} is not the end of pre {pre!r}")
-    if right and not nows(post).startswith(nows(right)):
+    if right and not strip_ws(post).startswith(strip_ws(right)):
         bad(f"screen right of cursor {right!r} is not the start of post {post!r}")
     if lrow > row:
         bad(f"lrow {lrow} > row {row}")
@@ -272,12 +297,138 @@ def check_hint_on_screen(screen: TrackingScreen, h: Hint, pad: int, where: str, 
     first = max(lrow, 0)
     shown = "".join(row_text(screen, top + 1 + r, pad) for r in range(first, row)) + left
     if lrow >= 0:
-        if nows(shown) != nows(pre):
+        if strip_ws(shown) != strip_ws(pre):
             bad(f"rows {lrow}..{row} show {shown!r}, pre is {pre!r}")
-    elif not nows(pre).endswith(nows(shown)):
+    elif not strip_ws(pre).endswith(strip_ws(shown)):
         bad(f"rows 0..{row} show {shown!r}, not a suffix of pre {pre!r}")
-    if ac not in (0, 1):
-        bad(f"ac={ac}")
+
+
+# --------------------------------------------------------------------------- replica
+
+
+KEY_RE = re.compile(r"\x1b\[200~.*?\x1b\[201~|\x1b\[[0-9;:?<>=]*[ -/]*[@-~]|\x1bO.|\x1b.|.", re.S)
+
+
+def split_keys(data: str) -> list[str]:
+    """Split step data into key events, one per element, as the terminal would send them."""
+    return KEY_RE.findall(data)
+
+
+class ReplicaClient:
+    """replica.mjs as a subprocess, using the same agent dir (keybindings) as pi."""
+
+    def __init__(self, agent_dir: str):
+        self.proc = subprocess.Popen(
+            ["node", os.path.join(REPO, "replica.mjs"), "--agent-dir", agent_dir],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        self.next_id = 1
+
+    def req(self, **obj) -> dict:
+        obj["id"] = self.next_id
+        self.next_id += 1
+        assert self.proc.stdin and self.proc.stdout
+        self.proc.stdin.write(json.dumps(obj) + "\n")
+        self.proc.stdin.flush()
+        r, _, _ = select.select([self.proc.stdout], [], [], STEP_TIMEOUT)
+        if not r:
+            raise RuntimeError(f"replica.mjs did not answer {obj['op']} within {STEP_TIMEOUT}s")
+        line = self.proc.stdout.readline()
+        if not line:
+            raise RuntimeError("replica.mjs exited")
+        reply = json.loads(line)
+        if reply.get("id") != obj["id"]:
+            raise RuntimeError(f"replica reply id mismatch: {reply}")
+        return reply
+
+    def close(self) -> None:
+        try:
+            self.proc.kill()
+            self.proc.wait()
+        except OSError:
+            pass
+
+
+def decode_state(h: Hint) -> dict | None:
+    st = h.fields.get("st")
+    return json.loads(base64.b64decode(st).decode("utf-8")) if st else None
+
+
+def row_cells(screen: pyte.Screen, y: int) -> list[tuple[str, bool]]:
+    line = screen.buffer[y]
+    return [(line[x].data, bool(line[x].reverse)) for x in range(screen.columns)]
+
+
+def replica_row_cells(row: str) -> list[tuple[str, bool]]:
+    scr = pyte.Screen(COLS, 1)
+    pyte.Stream(scr).feed(row)
+    return row_cells(scr, 0)
+
+
+def without_ac(st: dict) -> dict:
+    return {k: v for k, v in st.items() if k != "autocomplete"}
+
+
+def check_replica(on: "Pi", rep: ReplicaClient, hello: dict, h0: Hint, step: Step, where: str, fail: Failures) -> None:
+    """Replay the step's keys into the replica loaded from h0's st and compare with pi's next frame."""
+    st0 = decode_state(h0)
+    if st0 is None:
+        fail.add(where, f"hint before the step has no st: {h0.raw[:200]}")
+        return
+    for k in ("pi", "ext", "kb"):
+        if h0.fields.get(k) != hello.get(k):
+            fail.add(where, f"hint {k}={h0.fields.get(k)!r} but replica hello {k}={hello.get(k)!r}")
+            return
+    r = rep.req(op="load", term="pty", state=st0)
+    if not r.get("ok"):
+        fail.add(where, f"replica load failed: {r}")
+        return
+    keys = split_keys(step.data)
+    r = rep.req(op="keys", term="pty", keys=keys, batch=True)
+    if "error" in r:
+        fail.add(where, f"replica error: {r['error']}")
+        return
+    full = r["handled"] == len(keys)
+    if step.replica == "full":
+        if not full:
+            fail.add(where, f"replica refused key {r['handled']} {keys[r['handled']]!r}: {r.get('refused')}")
+            return
+    else:
+        reason = (r.get("refused") or {}).get("reason", "")
+        if full or not re.search(step.replica or "", reason):
+            fail.add(where, f"replica should refuse /{step.replica}/, got handled={r['handled']}/{len(keys)} {r.get('refused')}")
+        return
+    h1 = on.valid_hint()
+    st1 = decode_state(h1) if h1 else None
+    if h1 is None or st1 is None:
+        fail.add(where, "no hint with st after the step")
+        return
+    if r["counted"] != h1.i("keys") - h0.i("keys"):
+        fail.add(where, f"replica counted {r['counted']} keys, hint keys delta {h1.i('keys') - h0.i('keys')}")
+    if without_ac(r["state"]) != without_ac(st1):
+        diff = {k: (r["state"].get(k), st1.get(k)) for k in st1 if r["state"].get(k) != st1.get(k)}
+        fail.add(where, f"replica state differs from the next hint's st (replica, pi): {diff}")
+    # Content rows: between the borders.
+    rows = r["rows"][1:-1]
+    if len(rows) != h1.i("rows"):
+        fail.add(where, f"replica has {len(rows)} content rows, pi {h1.i('rows')}")
+        return
+    top = on.screen.cursor.y - h1.i("row") - 1
+    for i, row in enumerate(rows):
+        want = row_cells(on.screen, top + 1 + i)
+        got = replica_row_cells(row)
+        if got != want:
+            fail.add(
+                where,
+                f"content row {i} differs:\n    pi     : {''.join(c for c, _ in want)!r} rev@{[x for x, (_, rv) in enumerate(want) if rv]}"
+                f"\n    replica: {''.join(c for c, _ in got)!r} rev@{[x for x, (_, rv) in enumerate(got) if rv]}",
+            )
+    cur = r["cursor"]
+    if (cur["row"] - 1, cur["col"]) != (h1.i("row"), h1.i("col") + on.pad):
+        fail.add(where, f"replica cursor {cur} vs hint row={h1.i('row')} col={h1.i('col')} pad={on.pad}")
 
 
 # --------------------------------------------------------------------------- pi runner
@@ -315,6 +466,8 @@ class Pi:
             mode,
             "-e",
             os.environ.get("EDITOR_HINTS_EXT", os.path.join(REPO, "editor-hints.ts")),
+            "-e",
+            os.path.join(REPO, "test", "shortcut-ext.ts"),
         ]
         # Set the window size before pi starts so it never sees another size.
         master, slave = pty.openpty()
@@ -334,6 +487,7 @@ class Pi:
             finally:
                 os._exit(127)
         os.close(slave)
+        os.set_blocking(master, False)
         self.pid, self.fd = pid, master
         self.out = bytearray()
         self.last_output = time.time()
@@ -344,7 +498,7 @@ class Pi:
         self.decoder = codecs.getincrementaldecoder("utf-8")()
         self.pending = ""
         self.where = "startup"
-        self.frame = 0
+        self.step_frame = 0
         self.hint_count = 0
         self.frames = 0
 
@@ -358,6 +512,8 @@ class Pi:
             return
         try:
             chunk = os.read(self.fd, 65536)
+        except BlockingIOError:
+            return
         except OSError:
             chunk = b""
         if not chunk:
@@ -377,8 +533,6 @@ class Pi:
             for tok in ("\x1b]7502;", "\x1b[?2026h"):
                 if tok.startswith(tail) and tail != tok:
                     cut = esc
-            if tail.startswith("\x1b]7502;"):
-                cut = esc
             # ST of a hint: "...ESC" then "\" in the next chunk
             start = text.rfind("\x1b]7502;")
             if start != -1 and "\x1b\\" not in text[start:]:
@@ -394,8 +548,8 @@ class Pi:
                 self.frames += 1
                 h = self.screen.hint
                 if self.check and h is not None and h.valid:
-                    check_hint_on_screen(self.screen, h, self.pad, f"{self.where} frame {self.frame}", self.fail)
-                self.frame += 1
+                    check_hint_on_screen(self.screen, h, self.pad, f"{self.where} frame {self.step_frame}", self.fail)
+                self.step_frame += 1
                 self.stream.feed(m.group(0))
                 continue
             self.hint_count += 1
@@ -417,7 +571,20 @@ class Pi:
         return time.time() - self.last_output
 
     def send(self, data: str) -> None:
-        os.write(self.fd, data.encode("utf-8"))
+        # Write without blocking and keep reading, or a large write can deadlock
+        # with pi blocked on its own output.
+        buf = data.encode("utf-8")
+        deadline = time.time() + STEP_TIMEOUT
+        while buf:
+            if self.closed or time.time() > deadline:
+                raise RuntimeError(f"{self.where}: could not write input to pi")
+            _, w, _ = select.select([], [self.fd], [], 0.05)
+            if w:
+                try:
+                    buf = buf[os.write(self.fd, buf[:1024]) :]
+                except BlockingIOError:
+                    pass
+            self.read_available(0)
 
     def close(self) -> None:
         try:
@@ -448,26 +615,34 @@ STEP_TIMEOUT = 20.0
 STARTUP_TIMEOUT = 60.0
 
 
+def step_mismatches(h: Hint, step: Step) -> list[str]:
+    """What the hint gets wrong against the step's expectations at step end."""
+    out = []
+    pre, post = h.b64("pre"), h.b64("post")
+    if step.pre is not None and pre != step.pre:
+        out.append(f"pre={pre!r} expected {step.pre!r}")
+    if step.post is not None and post != step.post:
+        out.append(f"post={post!r} expected {step.post!r}")
+    if step.line is not None and pre + post != step.line:
+        out.append(f"pre+post={pre + post!r} expected {step.line!r}")
+    if step.ac is not None and h.i("ac") != step.ac:
+        out.append(f"ac={h.i('ac')} expected {step.ac}")
+    if step.lrow_negative and h.i("lrow") >= 0:
+        out.append(f"expected lrow < 0 (line start scrolled off), got {h.i('lrow')}")
+    if (h.fields.get("trunc") == "1") != step.trunc:
+        out.append(f"trunc={h.fields.get('trunc')} expected {int(step.trunc)}")
+    if ("st" in h.fields) == step.no_st:
+        out.append(f"st {'present' if step.no_st else 'missing'}")
+    return out
+
+
 def hint_matches(h: Hint | None, step: Step | None, keys_sent: int) -> bool:
     """True when the hint on screen reflects everything this step expects."""
     if step is not None and not step.focused:
         return h is None
     if h is None or h.i("keys") != keys_sent:
         return False
-    if step is None:
-        return True
-    pre, post = h.b64("pre"), h.b64("post")
-    if step.pre is not None and pre != step.pre:
-        return False
-    if step.post is not None and post != step.post:
-        return False
-    if step.line is not None and pre + post != step.line:
-        return False
-    if step.ac is not None and h.i("ac") != step.ac:
-        return False
-    if step.lrow_negative and h.i("lrow") >= 0:
-        return False
-    return True
+    return step is None or not step_mismatches(h, step)
 
 
 def wait_settled(on: Pi, off: Pi, step: Step | None, keys_sent: int) -> bool:
@@ -511,19 +686,9 @@ def step_end_checks(on: Pi, step: Step | None, keys_sent: int, where: str) -> No
     check_hint_on_screen(on.screen, h, on.pad, f"{where} end", fail)
     if h.i("keys") != keys_sent:
         fail.add(where, f"keys={h.i('keys')} expected {keys_sent}")
-    if step is None:
-        return
-    pre, post = h.b64("pre"), h.b64("post")
-    if step.pre is not None and pre != step.pre:
-        fail.add(where, f"pre={pre!r} expected {step.pre!r}")
-    if step.post is not None and post != step.post:
-        fail.add(where, f"post={post!r} expected {step.post!r}")
-    if step.line is not None and pre + post != step.line:
-        fail.add(where, f"pre+post={pre + post!r} expected {step.line!r}")
-    if step.ac is not None and h.i("ac") != step.ac:
-        fail.add(where, f"ac={h.i('ac')} expected {step.ac}")
-    if step.lrow_negative and h.i("lrow") >= 0:
-        fail.add(where, f"expected lrow < 0 (line start scrolled off), got {h.i('lrow')}")
+    if step is not None:
+        for msg in step_mismatches(h, step):
+            fail.add(where, msg)
 
 
 def compare(on: Pi, off: Pi, where: str, fail: Failures) -> None:
@@ -544,25 +709,40 @@ def run_config(mode: str, pad: int, script: list[Step], log_dir: str | None) -> 
     on = Pi(mode, {"PI_EDITOR_HINTS": "1"}, pad, label, check=True)
     off = Pi(mode, {"PI_EDITOR_HINTS": "0"}, pad, label, check=False)
     fail = Failures(label)
+    rep = ReplicaClient(on.agent_dir)
+    hello = rep.req(op="hello")
+    if "error" in hello:
+        fail.add("replica", f"hello failed: {hello['error']}")
     keys_sent = 0
     try:
         for idx in range(len(script) + 1):
             step = script[idx - 1] if idx else None
             where = f"step {idx} '{step.name}'" if step else "startup"
             on.where = off.where = where
-            on.frame = off.frame = 0
-            if step is not None:
-                keys_sent += step.keys
-                on.send(step.data)
-                off.send(step.data)
-            if not wait_settled(on, off, step, keys_sent):
-                fail.add(where, "timed out waiting for a settled, identical screen")
-            step_end_checks(on, step, keys_sent, where)
-            compare(on, off, where, fail)
+            on.step_frame = off.step_frame = 0
+            h0 = on.valid_hint()
+            try:
+                if step is not None:
+                    keys_sent += step.keys
+                    on.send(step.data)
+                    off.send(step.data)
+                if not wait_settled(on, off, step, keys_sent):
+                    fail.add(where, "timed out waiting for a settled, identical screen")
+                step_end_checks(on, step, keys_sent, where)
+                compare(on, off, where, fail)
+                if step is not None and step.replica is not None and "error" not in hello:
+                    if h0 is None:
+                        fail.add(where, "replica check needs a hint before the step")
+                    else:
+                        check_replica(on, rep, hello, h0, step, f"{where} replica", fail)
+                        fail.replica_steps += 1
+            except RuntimeError as e:
+                fail.add(where, str(e))
             if on.fail.items or off.fail.items or fail.items:
                 # Later steps depend on this one; stop at the first broken step.
                 break
     finally:
+        rep.close()
         on.close()
         off.close()
         if log_dir:
@@ -643,7 +823,7 @@ def main() -> int:
         for pad in pads:
             fail, n = run_config(mode, pad, script, args.log_dir)
             status = "PASS" if not fail.items else "FAIL"
-            print(f"{status} {fail.label}: {len(script)} steps, {n} hints, {len(fail.items)} failures", flush=True)
+            print(f"{status} {fail.label}: {len(script)} steps ({fail.replica_steps} replayed in replica.mjs), {n} hints, {len(fail.items)} failures", flush=True)
             for item in fail.items[:40]:
                 print("  " + item)
             if len(fail.items) > 40:
