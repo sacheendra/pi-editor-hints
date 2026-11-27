@@ -1,0 +1,4 @@
+node_modules/
+test/.venv/
+__pycache__/
+*.bin

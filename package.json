@@ -1,0 +1,19 @@
+{
+  "name": "pi-editor-hints",
+  "version": "0.1.0",
+  "description": "pi extension that reports the input editor's cursor and current line to the terminal via OSC 7502",
+  "type": "module",
+  "license": "MIT",
+  "keywords": ["pi-package"],
+  "files": ["editor-hints.ts", "README.md", "LICENSE"],
+  "pi": {
+    "extensions": ["./editor-hints.ts"]
+  },
+  "scripts": {
+    "test": "sh test/run.sh"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  }
+}
