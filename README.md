@@ -93,10 +93,12 @@ npm test          # or: sh test/run.sh
 ```
 
 The first run creates `test/.venv` with `pyte` and `wcwidth`. A full run takes
-about two minutes. `test/harness.py` runs real pi in a pty with a throwaway
+about a minute. `test/harness.py` runs real pi in a pty with a throwaway
 config dir (no model calls, your settings are untouched), types into the
-editor, replays the output through `pyte`, and checks every hint against the
-screen. It also checks that the screen is identical with `PI_EDITOR_HINTS=0`.
+editor, feeds the output through `pyte`, and checks every hint against the
+screen. A second pi with `PI_EDITOR_HINTS=0` gets the same keys, and its
+screen must be identical. After each step the harness waits for a settled
+state instead of sleeping for a fixed time.
 It covers regular and fullscreen mode with `editorPaddingX` 0 and 2.
 Options: `--mode regular|fullscreen`, `--pad N`, `--log-dir DIR`,
 `--skip-gating`; `EDITOR_HINTS_EXT=path` tests another copy of the extension.

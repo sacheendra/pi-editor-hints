@@ -3,9 +3,9 @@
 End-to-end check for editor-hints.ts.
 
 Runs real pi in a pty (no session, no other extensions, offline, throwaway
-PI_CODING_AGENT_DIR), types a scripted sequence of keys, captures the raw
-output and replays it through the pyte VT emulator. For every OSC 7502 hint it
-checks, at the end of every frame where the hint is still on screen:
+PI_CODING_AGENT_DIR) and feeds its output live into the pyte VT emulator while
+typing a scripted sequence of keys. For every OSC 7502 hint it checks, at the
+end of every frame where the hint is still on screen:
 
   - the emulator cursor when the OSC was parsed (tracked through scrolling)
     equals the hardware cursor pi set for that frame, and that cell is pi's
@@ -14,8 +14,10 @@ checks, at the end of every frame where the hint is still on screen:
   - pre+post is the logical line on screen (and equals the scripted line at
     the end of each step), keys equals the number of keys sent, ac matches.
 
-Each configuration also runs with PI_EDITOR_HINTS=0; the screens at the end of
-each step must be identical (text, attributes, cursor) and contain no OSC 7502.
+Each configuration runs a second pi with PI_EDITOR_HINTS=0 side by side, gets
+the same keys, and must never emit OSC 7502. After each step the harness waits
+(no fixed sleeps) until both are quiet, the hint shows the expected state, and
+both screens (text, attributes, cursor) are identical; a timeout is a failure.
 
 Never presses Enter on a prompt, so no model is called.
 """
@@ -24,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import codecs
 import fcntl
 import json
 import os
@@ -37,7 +40,7 @@ import sys
 import tempfile
 import termios
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import pyte
 from wcwidth import wcswidth
@@ -46,7 +49,6 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COLS, LINES = 60, 24
 BORDER = "─"
 
-HINT_RE = re.compile(r"\x1b\]7502;([^\x07\x1b]*)\x1b\\")
 TOKEN_RE = re.compile(r"\x1b\]7502;([^\x07\x1b]*)\x1b\\|\x1b\[\?2026h")
 
 
@@ -281,21 +283,29 @@ def check_hint_on_screen(screen: TrackingScreen, h: Hint, pad: int, where: str, 
 # --------------------------------------------------------------------------- pi runner
 
 
+def make_agent_dir(pad: int) -> str:
+    agent_dir = tempfile.mkdtemp(prefix="pi-editor-hints-agent-")
+    with open(os.path.join(agent_dir, "settings.json"), "w") as f:
+        json.dump({"editorPaddingX": pad, "quietStartup": True}, f)
+    return agent_dir
+
+
 class Pi:
-    def __init__(self, mode: str, extra_env: dict[str, str], agent_dir: str):
+    """pi in a pty whose output is fed live into a pyte screen."""
+
+    def __init__(self, mode: str, extra_env: dict[str, str], pad: int, label: str, check: bool):
+        self.pad = pad
+        self.check = check  # run hint checks (hints-on session)
+        self.fail = Failures(label)
+        self.agent_dir = make_agent_dir(pad)
         env = dict(os.environ)
         for k in list(env):
             if k.startswith("PI_") or k.startswith("HC_"):
                 env.pop(k)
-        env.update(extra_env)
-        env.update(
-            PI_CODING_AGENT_DIR=agent_dir,
-            PI_OFFLINE="1",
-            TERM="xterm-256color",
-            COLUMNS=str(COLS),
-            LINES=str(LINES),
-        )
         env.pop("TMUX", None)
+        env.update(extra_env)
+        env.update(PI_CODING_AGENT_DIR=self.agent_dir, PI_OFFLINE="1", TERM="xterm-256color")
+        env.update(COLUMNS=str(COLS), LINES=str(LINES))
         cmd = [
             os.environ.get("PI_BIN", "pi"),
             "--no-session",
@@ -306,33 +316,105 @@ class Pi:
             "-e",
             os.environ.get("EDITOR_HINTS_EXT", os.path.join(REPO, "editor-hints.ts")),
         ]
-        pid, fd = pty.fork()
+        # Set the window size before pi starts so it never sees another size.
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", LINES, COLS, 0, 0))
+        pid = os.fork()
         if pid == 0:
-            os.chdir(REPO)
             try:
+                os.close(master)
+                os.setsid()
+                fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+                for fd in (0, 1, 2):
+                    os.dup2(slave, fd)
+                if slave > 2:
+                    os.close(slave)
+                os.chdir(REPO)
                 os.execvpe(cmd[0], cmd, env)
             finally:
                 os._exit(127)
-        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", LINES, COLS, 0, 0))
-        self.pid, self.fd = pid, fd
+        os.close(slave)
+        self.pid, self.fd = pid, master
         self.out = bytearray()
+        self.last_output = time.time()
+        self.closed = False
+        # live emulator state
+        self.screen = TrackingScreen(COLS, LINES)
+        self.stream = pyte.Stream(self.screen)
+        self.decoder = codecs.getincrementaldecoder("utf-8")()
+        self.pending = ""
+        self.where = "startup"
+        self.frame = 0
+        self.hint_count = 0
+        self.frames = 0
 
-    def pump(self, quiet: float, maximum: float) -> None:
-        end = time.time() + maximum
-        last = time.time()
-        while time.time() < end:
-            r, _, _ = select.select([self.fd], [], [], 0.02)
-            if r:
-                try:
-                    chunk = os.read(self.fd, 65536)
-                except OSError:
-                    return
-                if not chunk:
-                    return
-                self.out += chunk
-                last = time.time()
-            elif time.time() - last >= quiet:
-                return
+    # -- output handling
+
+    def read_available(self, timeout: float) -> None:
+        if self.closed:
+            return
+        r, _, _ = select.select([self.fd], [], [], timeout)
+        if not r:
+            return
+        try:
+            chunk = os.read(self.fd, 65536)
+        except OSError:
+            chunk = b""
+        if not chunk:
+            self.closed = True
+            return
+        self.out += chunk
+        self.last_output = time.time()
+        self.feed(self.decoder.decode(chunk))
+
+    def feed(self, text: str) -> None:
+        text = self.pending + text
+        # Hold back a trailing escape sequence that could be an incomplete token.
+        cut = len(text)
+        esc = text.rfind("\x1b")
+        if esc != -1:
+            tail = text[esc:]
+            for tok in ("\x1b]7502;", "\x1b[?2026h"):
+                if tok.startswith(tail) and tail != tok:
+                    cut = esc
+            if tail.startswith("\x1b]7502;"):
+                cut = esc
+            # ST of a hint: "...ESC" then "\" in the next chunk
+            start = text.rfind("\x1b]7502;")
+            if start != -1 and "\x1b\\" not in text[start:]:
+                cut = min(cut, start)
+        self.pending = text[cut:]
+        text = text[:cut]
+        pos = 0
+        for m in TOKEN_RE.finditer(text):
+            self.stream.feed(text[pos : m.start()])
+            pos = m.end()
+            if m.group(0).startswith("\x1b[?2026h"):
+                # The previous frame is complete (pi positions the cursor after 2026l).
+                self.frames += 1
+                h = self.screen.hint
+                if self.check and h is not None and h.valid:
+                    check_hint_on_screen(self.screen, h, self.pad, f"{self.where} frame {self.frame}", self.fail)
+                self.frame += 1
+                self.stream.feed(m.group(0))
+                continue
+            self.hint_count += 1
+            if not self.check:
+                self.fail.add(self.where, "OSC 7502 emitted with PI_EDITOR_HINTS=0")
+            fields = dict(kv.split("=", 1) for kv in m.group(1).split(":"))
+            if fields.get("v") != "1":
+                self.fail.add(self.where, f"bad version: {m.group(1)}")
+            self.screen.hint = Hint(fields, self.screen.cursor.y, self.screen.cursor.x, raw=m.group(1))
+        self.stream.feed(text[pos:])
+        if "\x1b_pi:" in text:
+            self.fail.add(self.where, "pi-tui marker (APC) leaked to the terminal")
+
+    def valid_hint(self) -> Hint | None:
+        h = self.screen.hint
+        return h if h is not None and h.valid else None
+
+    def quiet_for(self) -> float:
+        return time.time() - self.last_output
 
     def send(self, data: str) -> None:
         os.write(self.fd, data.encode("utf-8"))
@@ -344,122 +426,153 @@ class Pi:
         except OSError:
             pass
         os.close(self.fd)
+        shutil.rmtree(self.agent_dir, ignore_errors=True)
 
 
-def make_agent_dir(pad: int) -> str:
-    agent_dir = tempfile.mkdtemp(prefix="pi-editor-hints-agent-")
-    with open(os.path.join(agent_dir, "settings.json"), "w") as f:
-        json.dump({"editorPaddingX": pad, "quietStartup": True}, f)
-    return agent_dir
+def pump_all(pis: list[Pi], timeout: float) -> None:
+    fds = {p.fd: p for p in pis if not p.closed}
+    if not fds:
+        time.sleep(timeout)
+        return
+    r, _, _ = select.select(list(fds), [], [], timeout)
+    for fd in r:
+        fds[fd].read_available(0)
 
 
-def run_session(mode: str, hints: bool, pad: int, script: list[Step], log_dir: str | None):
-    """Returns (raw output bytes, step end offsets)."""
-    agent_dir = make_agent_dir(pad)
-    pi = Pi(mode, {"PI_EDITOR_HINTS": "1" if hints else "0"}, agent_dir)
-    offsets = []
-    try:
-        pi.pump(quiet=1.5, maximum=20)
-        offsets.append(len(pi.out))
-        for step in script:
-            pi.send(step.data)
-            pi.pump(quiet=0.4, maximum=8)
-            offsets.append(len(pi.out))
-    finally:
-        pi.close()
-        shutil.rmtree(agent_dir, ignore_errors=True)
-    raw = bytes(pi.out)
-    if log_dir:
-        name = f"{mode}-pad{pad}-{'on' if hints else 'off'}.bin"
-        with open(os.path.join(log_dir, name), "wb") as f:
-            f.write(raw)
-    return raw, offsets
+# --------------------------------------------------------------------------- waiting
 
 
-def replay(raw: bytes, offsets: list[int], script: list[Step], pad: int, hints: bool, fail: Failures):
-    """Feed output through pyte; check hints. Returns screen snapshots at each step end."""
-    screen = TrackingScreen(COLS, LINES)
-    stream = pyte.Stream(screen)
-    snaps = []
+QUIET = 0.4  # seconds without output before a state counts as settled
+STARTUP_QUIET = 1.0
+STEP_TIMEOUT = 20.0
+STARTUP_TIMEOUT = 60.0
+
+
+def hint_matches(h: Hint | None, step: Step | None, keys_sent: int) -> bool:
+    """True when the hint on screen reflects everything this step expects."""
+    if step is not None and not step.focused:
+        return h is None
+    if h is None or h.i("keys") != keys_sent:
+        return False
+    if step is None:
+        return True
+    pre, post = h.b64("pre"), h.b64("post")
+    if step.pre is not None and pre != step.pre:
+        return False
+    if step.post is not None and post != step.post:
+        return False
+    if step.line is not None and pre + post != step.line:
+        return False
+    if step.ac is not None and h.i("ac") != step.ac:
+        return False
+    if step.lrow_negative and h.i("lrow") >= 0:
+        return False
+    return True
+
+
+def wait_settled(on: Pi, off: Pi, step: Step | None, keys_sent: int) -> bool:
+    """
+    Wait until both sessions are quiet, the hints-on session shows the hint the
+    step expects, and both screens are identical. Waiting on state instead of a
+    fixed delay makes slow startups and async notices harmless. Returns False on
+    timeout; the checks that follow then report what is wrong.
+    """
+    quiet = STARTUP_QUIET if step is None else QUIET
+    deadline = time.time() + (STARTUP_TIMEOUT if step is None else STEP_TIMEOUT)
+    while time.time() < deadline:
+        pump_all([on, off], 0.05)
+        if on.closed or off.closed:
+            return False
+        if on.frames == 0 or off.frames == 0:
+            continue
+        if min(on.quiet_for(), off.quiet_for()) < quiet:
+            continue
+        if not hint_matches(on.valid_hint(), step, keys_sent):
+            continue
+        if snapshot(on.screen) != snapshot(off.screen):
+            continue
+        return True
+    return False
+
+
+# --------------------------------------------------------------------------- run
+
+
+def step_end_checks(on: Pi, step: Step | None, keys_sent: int, where: str) -> None:
+    fail = on.fail
+    h = on.valid_hint()
+    if step is not None and not step.focused:
+        if h is not None:
+            fail.add(where, f"editor not focused but a hint is still valid: {h.raw}")
+        return
+    if h is None:
+        fail.add(where, "editor focused but no valid hint on screen at step end")
+        return
+    check_hint_on_screen(on.screen, h, on.pad, f"{where} end", fail)
+    if h.i("keys") != keys_sent:
+        fail.add(where, f"keys={h.i('keys')} expected {keys_sent}")
+    if step is None:
+        return
+    pre, post = h.b64("pre"), h.b64("post")
+    if step.pre is not None and pre != step.pre:
+        fail.add(where, f"pre={pre!r} expected {step.pre!r}")
+    if step.post is not None and post != step.post:
+        fail.add(where, f"post={post!r} expected {step.post!r}")
+    if step.line is not None and pre + post != step.line:
+        fail.add(where, f"pre+post={pre + post!r} expected {step.line!r}")
+    if step.ac is not None and h.i("ac") != step.ac:
+        fail.add(where, f"ac={h.i('ac')} expected {step.ac}")
+    if step.lrow_negative and h.i("lrow") >= 0:
+        fail.add(where, f"expected lrow < 0 (line start scrolled off), got {h.i('lrow')}")
+
+
+def compare(on: Pi, off: Pi, where: str, fail: Failures) -> None:
+    rows_a, xa, ya = snapshot(on.screen)
+    rows_b, xb, yb = snapshot(off.screen)
+    if (xa, ya) != (xb, yb):
+        fail.add(where, f"cursor differs with/without hints: ({ya},{xa}) vs ({yb},{xb})")
+    for y, (ra, rb) in enumerate(zip(rows_a, rows_b)):
+        if ra != rb:
+            ta = "".join(c[0] for c in ra)
+            tb = "".join(c[0] for c in rb)
+            fail.add(where, f"screen row {y} differs with/without hints:\n    on : {ta!r}\n    off: {tb!r}")
+
+
+def run_config(mode: str, pad: int, script: list[Step], log_dir: str | None) -> tuple[Failures, int]:
+    """Run the hints-on and hints-off sessions side by side, step by step."""
+    label = f"{mode} paddingX={pad}"
+    on = Pi(mode, {"PI_EDITOR_HINTS": "1"}, pad, label, check=True)
+    off = Pi(mode, {"PI_EDITOR_HINTS": "0"}, pad, label, check=False)
+    fail = Failures(label)
     keys_sent = 0
-    hint_count = 0
-    prev = 0
-    for idx, end in enumerate(offsets):
-        step = script[idx - 1] if idx > 0 else None
-        where_step = f"step {idx} '{step.name}'" if step else "startup"
-        if step:
-            keys_sent += step.keys
-        text = raw[prev:end].decode("utf-8", errors="strict")
-        prev = end
-        pos = 0
-        frame = 0
-        for m in TOKEN_RE.finditer(text):
-            stream.feed(text[pos : m.start()])
-            pos = m.end()
-            if m.group(0).startswith("\x1b[?2026h"):
-                # End of the previous frame (pi positions the cursor after 2026l).
-                if screen.hint is not None and screen.hint.valid:
-                    check_hint_on_screen(screen, screen.hint, pad, f"{where_step} frame {frame}", fail)
-                frame += 1
-                stream.feed(m.group(0))
-                continue
-            hint_count += 1
-            if not hints:
-                fail.add(where_step, "OSC 7502 emitted with PI_EDITOR_HINTS=0")
-            fields = dict(kv.split("=", 1) for kv in m.group(1).split(":"))
-            screen.hint = Hint(fields, screen.cursor.y, screen.cursor.x, raw=m.group(1))
-            if fields.get("v") != "1":
-                fail.add(where_step, f"bad version: {m.group(1)}")
-        stream.feed(text[pos:])
-        if "\x1b_pi:" in text:
-            fail.add(where_step, "pi-tui marker (APC) leaked to the terminal")
-        snaps.append(snapshot(screen))
-
-        if not hints:
-            continue
-        h = screen.hint if screen.hint is not None and screen.hint.valid else None
-        if step is None or step.focused:
-            if h is None:
-                fail.add(where_step, "editor focused but no valid hint on screen at step end")
-                continue
-            check_hint_on_screen(screen, h, pad, f"{where_step} end", fail)
-            if h.i("keys") != keys_sent:
-                fail.add(where_step, f"keys={h.i('keys')} expected {keys_sent}")
-            if step is None:
-                continue
-            pre, post = h.b64("pre"), h.b64("post")
-            if step.pre is not None and pre != step.pre:
-                fail.add(where_step, f"pre={pre!r} expected {step.pre!r}")
-            if step.post is not None and post != step.post:
-                fail.add(where_step, f"post={post!r} expected {step.post!r}")
-            if step.line is not None and pre + post != step.line:
-                fail.add(where_step, f"pre+post={pre + post!r} expected {step.line!r}")
-            if step.ac is not None and h.i("ac") != step.ac:
-                fail.add(where_step, f"ac={h.i('ac')} expected {step.ac}")
-            if step.lrow_negative and h.i("lrow") >= 0:
-                fail.add(where_step, f"expected lrow < 0 (line start scrolled off), got {h.i('lrow')}")
-        else:
-            if h is not None:
-                fail.add(where_step, f"editor not focused but a hint is still valid: {h.raw}")
-    if hints and hint_count == 0:
+    try:
+        for idx in range(len(script) + 1):
+            step = script[idx - 1] if idx else None
+            where = f"step {idx} '{step.name}'" if step else "startup"
+            on.where = off.where = where
+            on.frame = off.frame = 0
+            if step is not None:
+                keys_sent += step.keys
+                on.send(step.data)
+                off.send(step.data)
+            if not wait_settled(on, off, step, keys_sent):
+                fail.add(where, "timed out waiting for a settled, identical screen")
+            step_end_checks(on, step, keys_sent, where)
+            compare(on, off, where, fail)
+            if on.fail.items or off.fail.items or fail.items:
+                # Later steps depend on this one; stop at the first broken step.
+                break
+    finally:
+        on.close()
+        off.close()
+        if log_dir:
+            for p, name in ((on, "on"), (off, "off")):
+                with open(os.path.join(log_dir, f"{mode}-pad{pad}-{name}.bin"), "wb") as f:
+                    f.write(bytes(p.out))
+    fail.items[:0] = on.fail.items + off.fail.items
+    if on.hint_count == 0:
         fail.add("all", "no hints at all")
-    return snaps, hint_count
-
-
-def compare(on, off, script, fail: Failures):
-    for idx, (a, b) in enumerate(zip(on, off)):
-        where = f"step {idx} '{script[idx - 1].name}'" if idx else "startup"
-        if a == b:
-            continue
-        rows_a, xa, ya = a
-        rows_b, xb, yb = b
-        if (xa, ya) != (xb, yb):
-            fail.add(where, f"cursor differs with/without hints: ({ya},{xa}) vs ({yb},{xb})")
-        for y, (ra, rb) in enumerate(zip(rows_a, rows_b)):
-            if ra != rb:
-                ta = "".join(c[0] for c in ra)
-                tb = "".join(c[0] for c in rb)
-                fail.add(where, f"screen row {y} differs with/without hints:\n    on : {ta!r}\n    off: {tb!r}")
+    return fail, on.hint_count
 
 
 def check_gating() -> list[str]:
@@ -470,20 +583,40 @@ def check_gating() -> list[str]:
         ({"HC_TERMINAL_ID": "test", "PI_EDITOR_HINTS": "0"}, False),
         ({"PI_EDITOR_HINTS": "1"}, True),
     ]
+    pis = [Pi("regular", env, 0, f"gating {env}", check=want) for env, want in cases]
     errors = []
-    for env, want in cases:
-        agent_dir = make_agent_dir(0)
-        pi = Pi("regular", env, agent_dir)
-        try:
-            pi.pump(quiet=1.5, maximum=20)
-            pi.send("a")
-            pi.pump(quiet=0.4, maximum=8)
-        finally:
-            pi.close()
-            shutil.rmtree(agent_dir, ignore_errors=True)
-        got = b"\x1b]7502;" in pi.out
-        if got != want:
-            errors.append(f"env {env}: hints {'emitted' if got else 'missing'}, expected {'on' if want else 'off'}")
+    try:
+        # Ready: every session drew the editor with the typed "a" and went quiet.
+        sent = [False] * len(pis)
+        deadline = time.time() + STARTUP_TIMEOUT
+        while time.time() < deadline:
+            pump_all(pis, 0.05)
+            done = True
+            for i, p in enumerate(pis):
+                if p.frames == 0 or p.quiet_for() < STARTUP_QUIET:
+                    done = False
+                    continue
+                if not sent[i]:
+                    p.send("a")
+                    sent[i] = True
+                    done = False
+                    continue
+                if not any(row_text(p.screen, y).startswith("a ") for y in range(LINES)):
+                    done = False
+            if done:
+                break
+        for (env, want), p in zip(cases, pis):
+            if not any(row_text(p.screen, y).startswith("a ") for y in range(LINES)):
+                errors.append(f"env {env}: pi did not show the typed key (startup timed out)")
+                continue
+            got = p.hint_count > 0
+            if got != want:
+                errors.append(f"env {env}: hints {'emitted' if got else 'missing'}, expected {'on' if want else 'off'}")
+            elif want and (p.valid_hint() is None or p.valid_hint().i("keys") != 1):
+                errors.append(f"env {env}: no valid hint with keys=1 after typing")
+    finally:
+        for p in pis:
+            p.close()
     return errors
 
 
@@ -508,15 +641,9 @@ def main() -> int:
         total_fail += len(errors)
     for mode in modes:
         for pad in pads:
-            label = f"{mode} paddingX={pad}"
-            fail = Failures(label)
-            raw_on, off_on = run_session(mode, True, pad, script, args.log_dir)
-            raw_off, off_off = run_session(mode, False, pad, script, args.log_dir)
-            snaps_on, n = replay(raw_on, off_on, script, pad, True, fail)
-            snaps_off, _ = replay(raw_off, off_off, script, pad, False, fail)
-            compare(snaps_on, snaps_off, script, fail)
+            fail, n = run_config(mode, pad, script, args.log_dir)
             status = "PASS" if not fail.items else "FAIL"
-            print(f"{status} {label}: {len(script)} steps, {n} hints checked, {len(fail.items)} failures")
+            print(f"{status} {fail.label}: {len(script)} steps, {n} hints, {len(fail.items)} failures", flush=True)
             for item in fail.items[:40]:
                 print("  " + item)
             if len(fail.items) > 40:
