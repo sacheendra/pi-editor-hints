@@ -92,34 +92,14 @@ Requirements: `pi` on `PATH` (or set `PI_BIN`), `python3` with `venv`.
 npm test          # or: sh test/run.sh
 ```
 
-The first run creates `test/.venv` and installs `pyte` and `wcwidth` from
-`test/requirements.txt`. A full run takes about two minutes.
-
-`test/harness.py` starts pi in a pty with
-`pi --no-session --no-extensions --offline --tui-mode <mode> -e ./editor-hints.ts`
-and a throwaway `PI_CODING_AGENT_DIR`, so it does not read or change your pi
-settings. It never presses Enter on a prompt, so no model is called. It types
-ASCII, wide characters and emoji, lines that word-wrap and char-wrap, a line
-long enough to scroll the editor, newlines (ctrl+j), small and large
-bracketed pastes, backspace, left/right/up, autocomplete, and opens and closes
-the `/settings` dialog. The output is replayed through the `pyte` VT emulator.
-At the end of every frame where a hint is on screen it checks that:
-
-- the cursor position when the OSC was parsed (tracked through scrolling) is
-  the cursor pi set, and that cell is pi's reverse-video cursor,
-- `row`, `rows`, `col`, `width`, `lrow` match the borders and text on screen,
-- `pre`/`post` match the screen and the typed text, `keys` matches the keys
-  sent, `ac` matches,
-- no hint is on screen while the dialog has focus.
-
-Each configuration also runs with `PI_EDITOR_HINTS=0`, and the screen (text,
-attributes, cursor) after each step must be identical. It runs regular and
-fullscreen mode, each with `editorPaddingX` 0 and 2, plus a check of the
-environment variables.
-
-Options: `--mode regular|fullscreen`, `--pad N` (both repeatable),
-`--log-dir DIR` to keep the raw pty output, `--skip-gating`.
-`EDITOR_HINTS_EXT=path` tests another copy of the extension.
+The first run creates `test/.venv` with `pyte` and `wcwidth`. A full run takes
+about two minutes. `test/harness.py` runs real pi in a pty with a throwaway
+config dir (no model calls, your settings are untouched), types into the
+editor, replays the output through `pyte`, and checks every hint against the
+screen. It also checks that the screen is identical with `PI_EDITOR_HINTS=0`.
+It covers regular and fullscreen mode with `editorPaddingX` 0 and 2.
+Options: `--mode regular|fullscreen`, `--pad N`, `--log-dir DIR`,
+`--skip-gating`; `EDITOR_HINTS_EXT=path` tests another copy of the extension.
 
 ## Limitations
 
