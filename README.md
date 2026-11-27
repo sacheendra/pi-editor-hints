@@ -18,7 +18,7 @@ This package is the pi side only. Prediction in the terminal is not part of it.
 ## Install
 
 ```sh
-pi install git:github.com/<user>/pi-editor-hints
+pi install git:github.com/sacheendra/pi-editor-hints
 ```
 
 Or for a single run:
