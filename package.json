@@ -5,12 +5,12 @@
   "type": "module",
   "license": "MIT",
   "keywords": ["pi-package"],
-  "files": ["editor-hints.ts", "replica.mjs", "README.md", "REPLICA.md", "LICENSE"],
+  "files": ["editor-hints.ts", "transcript.ts", "replica.mjs", "README.md", "REPLICA.md", "TRANSCRIPT.md", "LICENSE"],
   "pi": {
     "extensions": ["./editor-hints.ts"]
   },
   "scripts": {
-    "test": "node --test test/replica.test.mjs && sh test/run.sh"
+    "test": "node --test test/replica.test.mjs test/transcript.test.mjs && sh test/run.sh"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

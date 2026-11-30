@@ -17,6 +17,10 @@ This package is the pi side, plus `replica.mjs`: a helper the terminal can run
 to replay keys through pi's own editor code (see [REPLICA.md](REPLICA.md)).
 Prediction in the terminal is not part of it.
 
+In fullscreen mode it also sends pi's rendered transcript and its scroll
+position (OSC 7503), so the terminal can draw a mouse wheel scroll before pi
+answers it: [TRANSCRIPT.md](TRANSCRIPT.md).
+
 ## Install
 
 ```sh
@@ -38,6 +42,7 @@ Or symlink `editor-hints.ts` into `~/.pi/agent/extensions/`.
 | `HC_TERMINAL_ID` | If set (the terminal sets it, e.g. Herdr), hints are on. |
 | `PI_EDITOR_HINTS=1` | Force on. |
 | `PI_EDITOR_HINTS=0` | Force off. pi's default editor is left in place. |
+| `PI_EDITOR_HINTS_TRANSCRIPT=0` | Hints only: no transcript sync. |
 
 ## Wire format (v1)
 
@@ -116,6 +121,8 @@ npm test          # node --test test/replica.test.mjs, then sh test/run.sh
 
 - `test/replica.test.mjs`: the `replica.mjs` protocol, with legacy and kitty
   key encodings.
+- `test/transcript.test.mjs`: transcript splices, messages and a fake
+  fullscreen TUI.
 - `test/harness.py` (via `test/run.sh`): real pi in a pty with a throwaway
   config dir (no model calls, your settings are untouched), output fed through
   `pyte`. Every hint is checked against the screen; a second pi with

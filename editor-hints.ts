@@ -9,6 +9,9 @@
  * Enabled when HC_TERMINAL_ID is set (the terminal sets it, e.g. Herdr).
  * PI_EDITOR_HINTS=1 forces it on, PI_EDITOR_HINTS=0 forces it off.
  *
+ * In fullscreen mode it also sends the transcript (OSC 7503, transcript.ts) unless
+ * PI_EDITOR_HINTS_TRANSCRIPT=0.
+ *
  * Wire format: ESC ] 7502 ; k=v:... ESC \ — fields in README.md, replica
  * fields in REPLICA.md.
  */
@@ -17,7 +20,8 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { CustomEditor, type ExtensionAPI, getPackageDir } from "@earendil-works/pi-coding-agent";
-import { CURSOR_MARKER, getKeybindings, isKittyProtocolActive, parseKey, visibleWidth } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, getKeybindings, isKittyProtocolActive, parseKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { attachTranscript } from "./transcript.ts";
 
 const OSC_ID = 7502;
 /** Version of this extension; replica.mjs must report the same. Keep in sync with package.json. */
@@ -284,6 +288,9 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", (_event, ctx) => {
 		if (!ctx.hasUI) return;
 		// embedWorkingStatus matches pi's default editor so the screen looks the same.
-		ctx.ui.setEditorComponent((tui, theme, kb) => new EditorHintsEditor(tui, theme, kb, { embedWorkingStatus: true }));
+		ctx.ui.setEditorComponent((tui, theme, kb) => {
+			if (process.env.PI_EDITOR_HINTS_TRANSCRIPT !== "0") attachTranscript(tui, { visibleWidth, truncateToWidth });
+			return new EditorHintsEditor(tui, theme, kb, { embedWorkingStatus: true });
+		});
 	});
 }
